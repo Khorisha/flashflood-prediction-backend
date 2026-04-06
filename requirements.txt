@@ -1,3 +1,5 @@
+# Requires Python 3.12.x — all packages below have prebuilt wheels for 3.12.
+# Do NOT upgrade to Python 3.13/3.14: pandas/tensorflow have no wheels yet.
 flask==3.0.3
 flask-cors==4.0.1
 numpy==1.26.4
