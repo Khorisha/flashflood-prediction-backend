@@ -1,12 +1,16 @@
+import io
 import os
 import pickle
+import tempfile
 import traceback
+import zipfile
 from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
 import requests
 import shap
+import tensorflow as tf
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from tensorflow import keras
@@ -15,17 +19,18 @@ app = Flask(__name__)
 CORS(app, origins="*")
 
 # ---------------------------------------------------------------------------
-# Load models once at startup
+# Constants
 # ---------------------------------------------------------------------------
 
 BASE_DIR  = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "model")
 
+# 15 features — matches scaler and model weights (no Rainfall_gradient_3h)
 FEATURE_COLS = [
     'Rainfall_mmhr', 'Temperature_C', 'Humidity_pct', 'Pressure_hPa',
     'WindSpeed_ms', 'WindDir_deg', 'SoilMoist_top_m3', 'SoilMoist_deep_m3',
     'API', 'Rain_sum_3h', 'Rain_sum_6h', 'Rain_sum_12h', 'Rain_sum_24h',
-    'CFSI', 'Rainfall_gradient_3h', 'Month'
+    'CFSI', 'Month'
 ]
 
 WEATHER_VARS = (
@@ -34,13 +39,84 @@ WEATHER_VARS = (
     "soil_moisture_0_to_7cm,soil_moisture_7_to_28cm"
 )
 
-PORT_LOUIS_LAT =  -20.1609
-PORT_LOUIS_LON =   57.5012
+PORT_LOUIS_LAT = -20.1609
+PORT_LOUIS_LON =  57.5012
+
+# ---------------------------------------------------------------------------
+# Model architecture builder  (replaces Lambda with tf.reduce_sum)
+# ---------------------------------------------------------------------------
+
+def _build_attention_gru(n_features=15, seq_len=24):
+    """
+    Attention GRU matching the saved model weights exactly.
+    Layer order / shapes verified against model.weights.h5:
+      gru        kernel (15, 192)  → GRU 64 units, return_sequences=True
+      dense      kernel (64,  1)   → attention score, tanh
+      dropout    rate 0.2
+      softmax    axis=1
+      multiply
+      [lambda → reduce_sum axis=1]  weights = none (stateless)
+      gru_1      kernel (15, 192)  → GRU 64 units, return_sequences=False
+      concatenate
+      dense_1    kernel (128, 32)  → Dense 32, relu
+      dropout    rate 0.3
+      dense_2    kernel (32,  1)   → Dense 1, sigmoid
+    """
+    inp     = keras.Input(shape=(seq_len, n_features))
+
+    # Attention branch
+    gru1    = keras.layers.GRU(64, return_sequences=True,
+                               dropout=0.3, recurrent_dropout=0.1)(inp)
+    attn    = keras.layers.Dense(1, activation='tanh')(gru1)
+    attn    = keras.layers.Dropout(0.2)(attn)
+    attn    = keras.layers.Softmax(axis=1)(attn)
+    weighted = keras.layers.Multiply()([gru1, attn])
+    ctx     = keras.layers.Lambda(
+                  lambda t: tf.reduce_sum(t, axis=1),
+                  output_shape=(64,))(weighted)
+
+    # Context GRU
+    gru2    = keras.layers.GRU(64, return_sequences=False,
+                               dropout=0.3, recurrent_dropout=0.1)(inp)
+
+    combined = keras.layers.Concatenate()([ctx, gru2])
+    x       = keras.layers.Dense(32, activation='relu')(combined)
+    x       = keras.layers.Dropout(0.3)(x)
+    out     = keras.layers.Dense(1, activation='sigmoid')(x)
+
+    return keras.Model(inp, out)
+
+
+def _load_gru_model(keras_path):
+    """
+    Rebuild architecture and load weights from a .keras zip archive.
+    Avoids all Keras 2 / Keras 3 deserialization conflicts.
+    """
+    model = _build_attention_gru()
+
+    with zipfile.ZipFile(keras_path, 'r') as z:
+        weights_bytes = z.read('model.weights.h5')
+
+    with tempfile.NamedTemporaryFile(suffix='.weights.h5', delete=False) as tmp:
+        tmp.write(weights_bytes)
+        tmp_path = tmp.name
+
+    try:
+        model.load_weights(tmp_path)
+    finally:
+        os.unlink(tmp_path)
+
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Load models once at startup
+# ---------------------------------------------------------------------------
 
 print("Loading models...")
-model_seed42  = keras.models.load_model(os.path.join(MODEL_DIR, "gru_ensemble_seed42.keras"))
-model_seed123 = keras.models.load_model(os.path.join(MODEL_DIR, "gru_ensemble_seed123.keras"))
-model_seed7   = keras.models.load_model(os.path.join(MODEL_DIR, "gru_ensemble_seed7.keras"))
+model_seed42  = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed42.keras"))
+model_seed123 = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed123.keras"))
+model_seed7   = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed7.keras"))
 MODELS = [model_seed42, model_seed123, model_seed7]
 
 with open(os.path.join(MODEL_DIR, "gru_ensemble_iso_seed42.pkl"),  "rb") as f:
@@ -57,38 +133,38 @@ with open(os.path.join(MODEL_DIR, "scaler.pkl"), "rb") as f:
 print("All models loaded.")
 
 # ---------------------------------------------------------------------------
-# Hardcoded risk zones  (lng = longitude, consistent with frontend Leaflet)
+# Hardcoded risk zones
 # ---------------------------------------------------------------------------
 
 ZONES = [
     {"id": 1, "name": "Riche Terre",           "lat": -20.1347, "lng": 57.5156,
      "risk_level": "HIGH",   "risk_score": 0.85, "radius_m": 600,
      "description": "Low-lying area prone to rapid waterlogging"},
-    {"id": 2, "name": "Plaine Verte",          "lat": -20.1598, "lng": 57.5089,
+    {"id": 2, "name": "Plaine Verte",           "lat": -20.1598, "lng": 57.5089,
      "risk_level": "HIGH",   "risk_score": 0.82, "radius_m": 500,
      "description": "Dense urban area with poor drainage"},
-    {"id": 3, "name": "Vallée Pitot",          "lat": -20.1623, "lng": 57.5021,
+    {"id": 3, "name": "Vallee Pitot",           "lat": -20.1623, "lng": 57.5021,
      "risk_level": "HIGH",   "risk_score": 0.79, "radius_m": 400,
      "description": "Valley catchment, water channels overflow fast"},
-    {"id": 4, "name": "Port Louis Waterfront", "lat": -20.1619, "lng": 57.5018,
+    {"id": 4, "name": "Port Louis Waterfront",  "lat": -20.1619, "lng": 57.5018,
      "risk_level": "MEDIUM", "risk_score": 0.55, "radius_m": 300,
      "description": "Near sea level, tidal surge risk"},
-    {"id": 5, "name": "Champ de Mars",         "lat": -20.1563, "lng": 57.5064,
+    {"id": 5, "name": "Champ de Mars",          "lat": -20.1563, "lng": 57.5064,
      "risk_level": "LOW",    "risk_score": 0.20, "radius_m": 400,
      "description": "Elevated area with better drainage"},
-    {"id": 6, "name": "Caudan",                "lat": -20.1630, "lng": 57.4982,
+    {"id": 6, "name": "Caudan",                 "lat": -20.1630, "lng": 57.4982,
      "risk_level": "MEDIUM", "risk_score": 0.48, "radius_m": 350,
      "description": "Reclaimed land, moderate drainage"},
-    {"id": 7, "name": "Tranquebar",            "lat": -20.1682, "lng": 57.5034,
+    {"id": 7, "name": "Tranquebar",             "lat": -20.1682, "lng": 57.5034,
      "risk_level": "HIGH",   "risk_score": 0.77, "radius_m": 500,
      "description": "Flood-prone area near Riviere Lataniers"},
-    {"id": 8, "name": "Saline",                "lat": -20.1490, "lng": 57.5132,
+    {"id": 8, "name": "Saline",                 "lat": -20.1490, "lng": 57.5132,
      "risk_level": "MEDIUM", "risk_score": 0.45, "radius_m": 450,
      "description": "Industrial zone, surface runoff risk"},
 ]
 
 # ---------------------------------------------------------------------------
-# Feature engineering
+# Feature engineering  (15 features)
 # ---------------------------------------------------------------------------
 
 def build_features(hourly_dict, timestamps):
@@ -127,27 +203,27 @@ def build_features(hourly_dict, timestamps):
     api_norm  = df['API'] / (api_max + 1e-8)
     df['CFSI'] = api_norm * soil_sat * pwi
 
-    df['Rainfall_gradient_3h'] = df['Rainfall_mmhr'].diff(3).fillna(0.0)
     df['Month'] = df['timestamp'].dt.month
 
     return df[FEATURE_COLS + ['timestamp']].reset_index(drop=True)
 
 # ---------------------------------------------------------------------------
-# Ensemble prediction (single window)
+# Risk helpers
 # ---------------------------------------------------------------------------
 
 def _prob_to_risk(prob):
-    if prob < 0.30:
-        return "LOW"
-    if prob < 0.60:
-        return "MEDIUM"
+    if prob < 0.30: return "LOW"
+    if prob < 0.60: return "MEDIUM"
     return "HIGH"
 
+# ---------------------------------------------------------------------------
+# Ensemble prediction (single window)
+# ---------------------------------------------------------------------------
+
 def run_ensemble(feature_df):
-    """Run 3-model ensemble on the last 24 rows. Returns dict with risk info."""
     values = feature_df[FEATURE_COLS].values
     scaled = SCALER.transform(values)
-    seq    = scaled[-24:].reshape(1, 24, 16)
+    seq    = scaled[-24:].reshape(1, 24, 15)
     month  = int(feature_df['Month'].iloc[-1])
 
     cal_probs = []
@@ -156,10 +232,9 @@ def run_ensemble(feature_df):
         cal = float(iso.predict([raw])[0])
         cal_probs.append(cal)
 
-    prob = float(np.mean(cal_probs))
-
+    prob      = float(np.mean(cal_probs))
     season    = "wet" if month in [11, 12, 1, 2, 3, 4] else "dry"
-    threshold = 0.35  if season == "wet" else 0.45
+    threshold = 0.35 if season == "wet" else 0.45
 
     return {
         "probability":    prob,
@@ -169,28 +244,23 @@ def run_ensemble(feature_df):
     }
 
 # ---------------------------------------------------------------------------
-# Batch ensemble prediction (all windows in one pass — used for forecast)
+# Batch ensemble prediction (forecast — all windows in one pass)
 # ---------------------------------------------------------------------------
 
 def run_ensemble_batch(scaled_all):
-    """
-    scaled_all: (N, 16) array of scaled features.
-    Builds sliding windows of 24 and predicts all at once.
-    Returns list of (index, prob) tuples for windows where i >= 23.
-    """
     n = len(scaled_all)
     if n < 24:
         return []
 
-    windows = np.stack([scaled_all[i - 23: i + 1] for i in range(23, n)])  # (W, 24, 16)
+    windows = np.stack([scaled_all[i - 23: i + 1] for i in range(23, n)])
 
     all_cal = []
     for model, iso in zip(MODELS, CALIBRATORS):
-        raw = model.predict(windows, verbose=0).flatten()  # (W,)
+        raw = model.predict(windows, verbose=0).flatten()
         cal = np.array(iso.predict(raw.tolist()), dtype=float)
         all_cal.append(cal)
 
-    probs = np.mean(all_cal, axis=0)  # (W,)
+    probs = np.mean(all_cal, axis=0)
     return [(23 + j, float(p)) for j, p in enumerate(probs)]
 
 # ---------------------------------------------------------------------------
@@ -207,13 +277,13 @@ def get_shap(feature_df):
         if n_bg == 0:
             raise ValueError("Not enough rows for SHAP background")
 
-        background  = np.stack([scaled[i: i + 24] for i in range(n_bg)])
-        seq         = scaled[-24:].reshape(1, 24, 16)
-        explainer   = shap.GradientExplainer(model_seed42, background)
-        shap_vals   = explainer.shap_values(seq)
+        background = np.stack([scaled[i: i + 24] for i in range(n_bg)])
+        seq        = scaled[-24:].reshape(1, 24, 15)
+        explainer  = shap.GradientExplainer(model_seed42, background)
+        shap_vals  = explainer.shap_values(seq)
 
-        arr = np.array(shap_vals[0] if isinstance(shap_vals, list) else shap_vals)
-        summed = arr.sum(axis=1)[0]  # (16,)
+        arr    = np.array(shap_vals[0] if isinstance(shap_vals, list) else shap_vals)
+        summed = arr.sum(axis=1)[0]
         return {FEATURE_COLS[i]: float(summed[i]) for i in range(len(FEATURE_COLS))}
 
     except Exception as e:
@@ -292,7 +362,6 @@ def predict():
 
     start_date = (requested_dt - timedelta(days=3)).strftime("%Y-%m-%d")
 
-    # Try archive first; fall back to forecast API (covers today / near future)
     feature_df = None
     try:
         feature_df = _fetch_archive(start_date, date_str)
@@ -306,7 +375,6 @@ def predict():
             print("Forecast fallback failed:", e2)
             return jsonify({"error": "weather data unavailable"}), 503
 
-    # Filter up to requested date + hour
     cutoff     = pd.Timestamp(f"{date_str} {hour:02d}:00:00")
     feature_df = feature_df[feature_df["timestamp"] <= cutoff].reset_index(drop=True)
 
@@ -324,11 +392,11 @@ def predict():
 
     last = feature_df.iloc[-1]
     weather = {
-        "temperature":   round(float(last["Temperature_C"]),   1),
-        "humidity":      round(float(last["Humidity_pct"]),     1),
-        "rainfall_mmhr": round(float(last["Rainfall_mmhr"]),    2),
-        "pressure":      round(float(last["Pressure_hPa"]),     1),
-        "wind_speed":    round(float(last["WindSpeed_ms"]),     1),
+        "temperature":   round(float(last["Temperature_C"]),  1),
+        "humidity":      round(float(last["Humidity_pct"]),    1),
+        "rainfall_mmhr": round(float(last["Rainfall_mmhr"]),   2),
+        "pressure":      round(float(last["Pressure_hPa"]),    1),
+        "wind_speed":    round(float(last["WindSpeed_ms"]),    1),
     }
 
     return jsonify({
@@ -352,13 +420,10 @@ def forecast():
         traceback.print_exc()
         return jsonify({"error": "weather data unavailable"}), 503
 
-    # Batch predict all valid 24-hour windows in one pass
     values    = feature_df[FEATURE_COLS].values
     scaled    = SCALER.transform(values)
-    idx_probs = run_ensemble_batch(scaled)  # [(row_index, prob), ...]
-
-    # Map row index → probability
-    prob_map = {idx: prob for idx, prob in idx_probs}
+    idx_probs = run_ensemble_batch(scaled)
+    prob_map  = {idx: prob for idx, prob in idx_probs}
 
     feature_df["date_only"] = feature_df["timestamp"].dt.date
     unique_days = sorted(feature_df["date_only"].unique())[:7]
@@ -368,8 +433,8 @@ def forecast():
         day_str  = str(day_date)
         day_rows = feature_df[feature_df["date_only"] == day_date]
 
-        hours      = []
-        day_probs  = []
+        hours     = []
+        day_probs = []
 
         for row_i, row in day_rows.iterrows():
             prob = prob_map.get(row_i)
