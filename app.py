@@ -2,6 +2,7 @@ import io
 import os
 import pickle
 import tempfile
+import threading
 import traceback
 import zipfile
 from datetime import datetime, timedelta
@@ -17,6 +18,11 @@ from tensorflow import keras
 
 app = Flask(__name__)
 CORS(app, origins="*")
+
+# ---------------------------------------------------------------------------
+# Readiness flag — set to True once all models are loaded
+# ---------------------------------------------------------------------------
+model_ready = False
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -110,27 +116,47 @@ def _load_gru_model(keras_path):
 
 
 # ---------------------------------------------------------------------------
-# Load models once at startup
+# Load models in a background thread so Gunicorn can answer /health
+# immediately while the heavy GRU models are still loading on Render.
 # ---------------------------------------------------------------------------
 
-print("Loading models...")
-model_seed42  = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed42.keras"))
-model_seed123 = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed123.keras"))
-model_seed7   = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed7.keras"))
-MODELS = [model_seed42, model_seed123, model_seed7]
+MODELS      = []
+CALIBRATORS = []
+SCALER      = None
 
-with open(os.path.join(MODEL_DIR, "gru_ensemble_iso_seed42.pkl"),  "rb") as f:
-    iso_seed42  = pickle.load(f)
-with open(os.path.join(MODEL_DIR, "gru_ensemble_iso_seed123.pkl"), "rb") as f:
-    iso_seed123 = pickle.load(f)
-with open(os.path.join(MODEL_DIR, "gru_ensemble_iso_seed7.pkl"),   "rb") as f:
-    iso_seed7   = pickle.load(f)
-CALIBRATORS = [iso_seed42, iso_seed123, iso_seed7]
 
-with open(os.path.join(MODEL_DIR, "scaler.pkl"), "rb") as f:
-    SCALER = pickle.load(f)
+def _load_models():
+    """Runs in a daemon thread at startup. Sets model_ready when done."""
+    global model_ready, MODELS, CALIBRATORS, SCALER
 
-print("All models loaded.")
+    print("Loading models (background)...")
+    try:
+        m42  = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed42.keras"))
+        m123 = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed123.keras"))
+        m7   = _load_gru_model(os.path.join(MODEL_DIR, "gru_ensemble_seed7.keras"))
+        MODELS[:] = [m42, m123, m7]
+
+        with open(os.path.join(MODEL_DIR, "gru_ensemble_iso_seed42.pkl"),  "rb") as f:
+            iso42  = pickle.load(f)
+        with open(os.path.join(MODEL_DIR, "gru_ensemble_iso_seed123.pkl"), "rb") as f:
+            iso123 = pickle.load(f)
+        with open(os.path.join(MODEL_DIR, "gru_ensemble_iso_seed7.pkl"),   "rb") as f:
+            iso7   = pickle.load(f)
+        CALIBRATORS[:] = [iso42, iso123, iso7]
+
+        with open(os.path.join(MODEL_DIR, "scaler.pkl"), "rb") as f:
+            SCALER = pickle.load(f)
+
+        model_ready = True
+        print("All models loaded — service is ready.")
+    except Exception:
+        traceback.print_exc()
+        print("Model loading FAILED — /ready will stay 503.")
+
+
+# Start loading immediately; daemon=True so it doesn't block process exit
+_loader_thread = threading.Thread(target=_load_models, daemon=True)
+_loader_thread.start()
 
 # ---------------------------------------------------------------------------
 # Hardcoded risk zones
@@ -279,7 +305,7 @@ def get_shap(feature_df):
 
         background = np.stack([scaled[i: i + 24] for i in range(n_bg)])
         seq        = scaled[-24:].reshape(1, 24, 15)
-        explainer  = shap.GradientExplainer(model_seed42, background)
+        explainer  = shap.GradientExplainer(MODELS[0], background)
         shap_vals  = explainer.shap_values(seq)
 
         arr    = np.array(shap_vals[0] if isinstance(shap_vals, list) else shap_vals)
@@ -332,9 +358,22 @@ def _fetch_forecast_api():
 # Routes
 # ---------------------------------------------------------------------------
 
+@app.route("/health", methods=["GET"])
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "model": "GRU Ensemble 3-seed"})
+    # Always 200 — never blocks, even while models are loading.
+    # Render uses this as the liveness probe so the container isn't killed.
+    return jsonify({"status": "ok"}), 200
+
+
+@app.route("/ready", methods=["GET"])
+@app.route("/api/ready", methods=["GET"])
+def ready():
+    # 200 only once the background loader has finished.
+    # Callers (frontend health-check, Render readiness probe) can poll this.
+    if model_ready:
+        return jsonify({"status": "ready", "model": "GRU Ensemble 3-seed"}), 200
+    return jsonify({"status": "loading", "message": "Model is still loading, please wait."}), 503
 
 
 @app.route("/api/zones", methods=["GET"])
@@ -344,6 +383,9 @@ def zones():
 
 @app.route("/api/predict", methods=["POST"])
 def predict():
+    if not model_ready:
+        return jsonify({"error": "Model is still loading. Check /ready and retry in a moment."}), 503
+
     body = request.get_json(force=True)
     if not body:
         return jsonify({"error": "request body required"}), 400
@@ -413,6 +455,9 @@ def predict():
 
 @app.route("/api/forecast", methods=["GET"])
 def forecast():
+    if not model_ready:
+        return jsonify({"error": "Model is still loading. Check /ready and retry in a moment."}), 503
+
     try:
         feature_df = _fetch_forecast_api()
     except Exception as e:
